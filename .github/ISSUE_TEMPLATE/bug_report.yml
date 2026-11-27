@@ -1,0 +1,99 @@
+name: Bug Report
+description: Report a reproducible problem or unexpected behavior in pi-tools-search
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a problem. Please include enough detail for us to reproduce it, and remove credentials, private paths, and sensitive tool metadata from diagnostics.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect instead?
+      placeholder: tool_search loaded the wrong tools even though the correct one is registered as a deferred MCP tool.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Include the smallest setup, configuration, environment variables, and command sequence that reproduces the problem.
+      placeholder: |
+        1. Install with `pi install git:github.com/zvec-ai/pi-tools-search`.
+        2. Register N deferred tools (or connect an MCP server) ...
+        3. Ask Pi to "...".
+        4. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Version and Diagnostics
+      description: Run `/pi-tools-status` inside Pi, plus `node --version` and your Pi version. Include the backend line (zvec hybrid vs BM25 fallback). Sanitize sensitive output before pasting it.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Error Output
+      description: Paste the complete relevant error, stack trace, or `[pi-tools-search]` log lines (for example an index build fallback). Sanitize sensitive output.
+      render: shell
+    validations:
+      required: false
+
+  - type: input
+    id: operating_system
+    attributes:
+      label: Operating System
+      placeholder: macOS 15 (Apple Silicon), Ubuntu 24.04 (x86_64), or Windows 11
+    validations:
+      required: true
+
+  - type: dropdown
+    id: installation_method
+    attributes:
+      label: Installation Method
+      options:
+        - pi install npm:@zvec/pi-tools-search
+        - pi install git:github.com/zvec-ai/pi-tools-search
+        - pi install ./local-path
+        - pi -e (one-shot)
+        - Built from source
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: affected_area
+    attributes:
+      label: Affected Area
+      multiple: true
+      options:
+        - Installation or packaging
+        - Index build or cache
+        - Search or retrieval quality
+        - Embedding model or download
+        - Pi integration (tool_search)
+        - Pre-retrieval
+        - BM25 fallback
+        - Native library (zvec / onnxruntime)
+        - Other
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: I checked the README (including Limitations) and existing issues.
+          required: true
+        - label: I removed credentials, private paths, and sensitive tool metadata from this report.
+          required: true

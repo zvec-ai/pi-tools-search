@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+.venv/
+
+# Test and coverage output
+coverage/
+*.log
+*.tgz
+
+# Local scratch: index stores written by experiments and manual smoke runs
+/.scratch/
+/index-*/
+/*.meta.json
+
+# Benchmark artifacts: regenerable, see benchmarks/REPORT.md
+# (`data/` from export_dataset.py, `results/` from the run_*.ts|py scripts,
+# `.e2e/` the pinned Pi binary plus tool specs, `.zvec-index/` the index caches)
+benchmarks/data/
+benchmarks/results/
+benchmarks/.e2e/
+benchmarks/.zvec-index/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Registry credentials (tokens live in the user-level ~/.npmrc)
+.npmrc
+.yarnrc
+.yarnrc.yml
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

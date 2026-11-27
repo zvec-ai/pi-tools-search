@@ -1,0 +1,15 @@
+node_modules/
+coverage/
+package-lock.json
+*.tgz
+*.md
+
+# Benchmark datasets and generated artifacts
+benchmarks/corpus.json
+benchmarks/queries.json
+benchmarks/data/
+benchmarks/results/
+benchmarks/.e2e/
+benchmarks/.zvec-index/
+benchmarks/.tdb-src/
+__pycache__/

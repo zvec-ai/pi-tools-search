@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  # Static checks: no native library, no model, no network beyond `npm ci`.
+  # Own job so a lint/format/type error surfaces in about a minute.
+  quality:
+    name: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
+
+  # Pure-logic tests: signature, fusion, sparse, document, bm25. No native
+  # library and no model download, so they run fast on every platform.
+  unit:
+    name: unit (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 22.19.0
+          - os: ubuntu-latest
+            node: 24
+          - os: macos-latest
+            node: 24
+          - os: windows-latest
+            node: 24
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run test:unit
+
+  # Extension + index tests against the real zvec native library, using
+  # injected deterministic embeddings (still no model download).
+  integration:
+    name: integration (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 22.19.0
+          - os: ubuntu-latest
+            node: 24
+          - os: macos-latest
+            node: 24
+          - os: windows-latest
+            node: 24
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run test:integration
+
+  # The release gate from `npm run check`: the same unit + integration suites,
+  # with the test runner's own coverage thresholds. Separate job so a coverage
+  # regression is named as such instead of hiding inside the matrix.
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:coverage
+
+  # Prove the package is publishable and the `files` allowlist ships what the
+  # extension needs (src, examples, docs, license) and nothing it should not.
+  package-candidate:
+    name: package candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Check the version fields agree
+        run: |
+          PKG="$(node -p "require('./package.json').version")"
+          LOCK="$(node -p "require('./package-lock.json').version")"
+          LOCK_ROOT="$(node -p "require('./package-lock.json').packages[''].version")"
+          if [[ "$PKG" != "$LOCK" || "$PKG" != "$LOCK_ROOT" ]]; then
+            echo "::error::package.json ($PKG) and package-lock.json ($LOCK / $LOCK_ROOT) versions must match"
+            exit 1
+          fi
+      - name: Build the candidate tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --pack-destination "$RUNNER_TEMP/package"
+      - name: Verify the tarball contents
+        run: |
+          TARBALL="$(ls "$RUNNER_TEMP/package"/*.tgz)"
+          echo "Packed: $TARBALL"
+          tar -tzf "$TARBALL" | sort
+          # The extension entry point declared in package.json `pi.extensions` must ship.
+          tar -tzf "$TARBALL" | grep -q '^package/src/index.ts$' \
+            || { echo "::error::package/src/index.ts missing from the tarball"; exit 1; }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-candidate
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 1

@@ -1,0 +1,61 @@
+name: Feature Request
+description: Suggest a new capability or an improvement to pi-tools-search
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping shape pi-tools-search. Describe the user problem first so we can evaluate the best solution and its scope.
+
+  - type: textarea
+    id: problem_or_motivation
+    attributes:
+      label: Problem or Motivation
+      description: What workflow, limitation, or use case should pi-tools-search address? Who is affected?
+      placeholder: I need tool_search to ... but currently ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed Solution
+      description: How would you like it to work? Configuration examples, environment variables, or interface sketches are welcome.
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: What workarounds or alternative designs have you tried or considered?
+    validations:
+      required: false
+
+  - type: dropdown
+    id: affected_area
+    attributes:
+      label: Affected Area
+      multiple: true
+      options:
+        - Installation or packaging
+        - Index build or cache
+        - Search or retrieval
+        - Embedding models or providers
+        - Pi integration (tool_search)
+        - Pre-retrieval
+        - Configuration
+        - Benchmarks or evaluation
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional_context
+    attributes:
+      label: Additional Context
+      description: Add examples, links, screenshots, benchmark results, or other context that would help evaluate the request.
+    validations:
+      required: false

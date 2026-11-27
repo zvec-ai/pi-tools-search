@@ -1,0 +1,254 @@
+name: Publish to npm
+
+# Two phases, like a canary channel: every release lands on the `next` dist-tag
+# and is then installed back *from the registry* on Linux, macOS and Windows.
+# `latest` only moves after that smoke passes — in the same run when `promote` is
+# set, or in a later run when the first one failed after publishing.
+on:
+  workflow_dispatch:
+    inputs:
+      promote:
+        description: >-
+          Move `latest` to this version once the registry smoke passes. Leave
+          unchecked to stage the version under `next` only.
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  package-candidate:
+    name: Build release candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      name: ${{ steps.release.outputs.name }}
+      version: ${{ steps.release.outputs.version }}
+      decision: ${{ steps.release.outputs.decision }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Validate release source and version
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$RELEASE_REF" != "refs/heads/main" ]]; then
+            echo "::error::npm releases must run from main, not $RELEASE_REF"
+            exit 1
+          fi
+
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          LOCK_VERSION="$(node -p "require('./package-lock.json').version")"
+          LOCK_ROOT_VERSION="$(node -p "require('./package-lock.json').packages[''].version")"
+          EXPECTED_TAG="v$PACKAGE_VERSION"
+
+          if [[ "$LOCK_VERSION" != "$PACKAGE_VERSION" || "$LOCK_ROOT_VERSION" != "$PACKAGE_VERSION" ]]; then
+            echo "::error::package.json and package-lock.json versions must match"
+            exit 1
+          fi
+
+          TAG_SHA="$(git rev-parse --verify "refs/tags/$EXPECTED_TAG^{commit}" 2>/dev/null)" || true
+          if [[ -z "$TAG_SHA" || "$TAG_SHA" != "$RELEASE_SHA" ]]; then
+            echo "::error::$EXPECTED_TAG must point to the main commit being released ($RELEASE_SHA)"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run release checks
+        run: npm run check
+
+      - name: Build the release tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --pack-destination "$RUNNER_TEMP/package"
+
+      - name: Verify the tarball ships the extension
+        run: |
+          TARBALL="$(ls "$RUNNER_TEMP/package"/*.tgz)"
+          tar -tzf "$TARBALL" | sort
+          # The entry point declared in package.json `pi.extensions` must be in the artifact.
+          tar -tzf "$TARBALL" | grep -q '^package/src/index.ts$' \
+            || { echo "::error::package/src/index.ts missing from the tarball"; exit 1; }
+
+      # Whether this version still has to reach npm is a question about bytes: an
+      # already published, identical tarball is reused, so a release that failed
+      # at the registry smoke can be retried instead of burning a version number.
+      - name: Decide whether this version still needs publishing
+        id: release
+        env:
+          RELEASE_TARBALL_DIR: ${{ runner.temp }}/package
+        run: node --import tsx scripts/release-preflight.ts
+
+      - name: Upload the release candidate
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Prove the release candidate works at release time before anything is published:
+  # the two-process real-model smoke from the checkout, then the packed tarball
+  # installed as a dependency (the topology Pi uses) and run to a `process.exit`
+  # with a live native collection, which is what catches a bad onnxruntime-node.
+  verify-smoke:
+    name: Verify release candidate (${{ matrix.os }})
+    needs: package-candidate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download the release candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/package
+
+      - name: Restore the real model cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pi-tools-search-model-cache
+          key: >-
+            tools-search-model-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/model.ts', 'src/embedder.ts', 'package-lock.json') }}
+
+      - name: Run the two-process real-model smoke test
+        env:
+          PI_TOOLS_SEARCH_MODEL_CACHE: ${{ runner.temp }}/pi-tools-search-model-cache
+        run: npm run smoke
+
+      - name: Clean-install the packed tarball and run it
+        env:
+          PI_TOOLS_SEARCH_PACKAGE_TARBALL: ${{ runner.temp }}/package
+          PI_TOOLS_SEARCH_MODEL_CACHE: ${{ runner.temp }}/pi-tools-search-model-cache
+        run: npm run smoke:package
+
+  publish:
+    name: Publish verified candidate to next
+    needs: [package-candidate, verify-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # npm provenance: the attestation is signed with this workflow's OIDC token.
+      id-token: write
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Download the verified release candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/package
+
+      - name: Publish under the staging tag
+        if: ${{ needs.package-candidate.outputs.decision == 'unpublished' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish "$RUNNER_TEMP/package"/*.tgz --access public --provenance --tag next
+
+      - name: Point the staging tag at the already published version
+        if: ${{ needs.package-candidate.outputs.decision == 'published' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PACKAGE: ${{ needs.package-candidate.outputs.name }}
+          VERSION: ${{ needs.package-candidate.outputs.version }}
+        run: npm dist-tag add "$PACKAGE@$VERSION" next
+
+  # verify-smoke installs the local tarball; this one installs from the registry,
+  # which is how a missing `files` entry, a broken `exports` map or an artifact
+  # npm mangled on the way up actually surfaces.
+  registry-smoke:
+    name: Verify the registry artifact (${{ matrix.os }})
+    needs: [package-candidate, publish]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Restore the real model cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pi-tools-search-model-cache
+          key: >-
+            tools-search-model-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/model.ts', 'src/embedder.ts', 'package-lock.json') }}
+
+      - name: Install the published version the way Pi does and run it
+        env:
+          PI_TOOLS_SEARCH_REGISTRY_SPEC: "${{ needs.package-candidate.outputs.name }}@${{ needs.package-candidate.outputs.version }}"
+          PI_TOOLS_SEARCH_MODEL_CACHE: ${{ runner.temp }}/pi-tools-search-model-cache
+        run: npm run smoke:package
+
+  # The default tag is the one users and `pi install` resolve without asking, so
+  # it moves last, and only on an explicit request.
+  promote:
+    name: Move latest to the verified version
+    needs: [package-candidate, registry-smoke]
+    if: ${{ inputs.promote }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Move the latest dist-tag
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PACKAGE: ${{ needs.package-candidate.outputs.name }}
+          VERSION: ${{ needs.package-candidate.outputs.version }}
+        run: npm dist-tag add "$PACKAGE@$VERSION" latest

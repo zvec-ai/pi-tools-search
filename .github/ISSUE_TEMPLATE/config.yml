@@ -1,0 +1,17 @@
+blank_issues_enabled: false
+contact_links:
+  - name: README and Configuration
+    url: https://github.com/zvec-ai/pi-tools-search#readme
+    about: Read what the extension does, how to install it, and every environment variable it supports.
+
+  - name: Benchmark Report
+    url: https://github.com/zvec-ai/pi-tools-search/blob/main/benchmarks/REPORT.md
+    about: Full retrieval, token, latency, and end-to-end results versus Pi's built-in BM25 tool_search.
+
+  - name: Pi Packages Documentation
+    url: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md
+    about: How Pi installs, loads, and manages extension packages.
+
+  - name: zvec Community (Discord)
+    url: https://discord.gg/rKddFBBu9z
+    about: Ask questions and discuss with the zvec community in real time.
