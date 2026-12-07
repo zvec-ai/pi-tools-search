@@ -4,6 +4,12 @@ name: Publish to npm
 # and is then installed back *from the registry* on Linux, macOS and Windows.
 # `latest` only moves after that smoke passes — in the same run when `promote` is
 # set, or in a later run when the first one failed after publishing.
+#
+# One thing this cannot do: canary a package's *first* version. npm opens the
+# package through a server-side staged-publish placeholder (`0.0.0-stage`, no
+# `_npmVersion` and no attestation — it never came from a CLI) and points
+# `latest` at the real version when it lands, whatever `--tag` asked for. From
+# the second version on, `latest` already exists and `--tag next` leaves it alone.
 on:
   workflow_dispatch:
     inputs:

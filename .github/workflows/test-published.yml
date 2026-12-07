@@ -1,0 +1,133 @@
+name: Test Published Package
+
+# CI proves the working tree, and `publish.yml`'s registry-smoke proves the
+# artifact once, on the day it ships. Neither catches what happens afterwards: a
+# dependency republished under a caret range, an npm change to how
+# `optionalDependencies` are placed, a runner image that moves, a registry that
+# starts serving something else. This installs whatever the tag points at into a
+# throwaway consumer exactly the way `pi install` does — as a dependency, no dev,
+# no peer, so our root `overrides` do not apply — and runs a real model against
+# it, twice a day, on every platform the README claims.
+
+on:
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: Registry spec to install
+        type: string
+        required: false
+        default: "@zvec/pi-tools-search@latest"
+  schedule:
+    - cron: "17 */12 * * *"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  published:
+    name: published (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            runner: ubuntu-latest
+            model: ""
+          - name: Linux arm64
+            runner: ubuntu-24.04-arm
+            model: ""
+          - name: macOS arm64
+            runner: macos-latest
+            model: ""
+          - name: macOS x64
+            runner: macos-15-intel
+            model: potion
+          - name: Windows x64
+            runner: windows-latest
+            model: ""
+          - name: Windows arm64
+            runner: windows-11-arm
+            model: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # ~1 s, no weights, and on `macos-15-intel` it is the only check anywhere
+      # that reaches the `darwin-x64` arch gap on real hardware.
+      - name: Check the host resolves a model it can actually run
+        run: npm run check:host
+      - name: Restore the real model cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pi-tools-search-model-cache
+          key: >-
+            tools-search-model-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/model.ts', 'src/embedder.ts', 'package-lock.json') }}
+      - name: Install the published package the way Pi does and run it
+        env:
+          PI_TOOLS_SEARCH_REGISTRY_SPEC: ${{ inputs.spec || '@zvec/pi-tools-search@latest' }}
+          PI_TOOLS_SEARCH_MODEL_CACHE: ${{ runner.temp }}/pi-tools-search-model-cache
+          # The consumer script builds through `defaultSpec()`, which reads
+          # EMBED_MODEL and never consults the platform probe — the automatic
+          # swap to `potion` belongs to the extension path, and `check:host`
+          # above is what proves it. A host whose onnxruntime-node cannot load
+          # therefore has to name the model that can.
+          EMBED_MODEL: ${{ matrix.model }}
+        run: npm run smoke:package
+
+  # The musl half of the platform claim. `node:22-alpine` has none of the tools a
+  # `container:` job assumes — no git for actions/checkout, no bash, no python —
+  # so the job runs on a normal Ubuntu runner and drives the container over a
+  # bind mount instead. Alpine is also where `onnxruntime-node` is most
+  # deceptive: its `linux/*` binding is present in the tarball and glibc-linked,
+  # so nothing but a real musl run shows whether the fallback fires.
+  published-musl:
+    name: published (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64 musl
+            runner: ubuntu-latest
+          - name: Linux arm64 musl
+            runner: ubuntu-24.04-arm
+    env:
+      MUSL_CONTAINER: pi-tools-search-published-musl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Start the Alpine container
+        run: |
+          docker run -d --name "$MUSL_CONTAINER" \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            node:22-alpine sleep infinity
+      - name: Install the locked test tools
+        run: docker exec -w /work "$MUSL_CONTAINER" npm ci
+      - name: Prove the musl fallback fires without being asked
+        run: docker exec -w /work "$MUSL_CONTAINER" npm run check:host
+      - name: Install the published package the way Pi does and run it
+        env:
+          PI_TOOLS_SEARCH_REGISTRY_SPEC: ${{ inputs.spec || '@zvec/pi-tools-search@latest' }}
+          EMBED_MODEL: potion
+        run: >-
+          docker exec -w /work -e PI_TOOLS_SEARCH_REGISTRY_SPEC -e EMBED_MODEL
+          "$MUSL_CONTAINER" npm run smoke:package
+      - name: Tear down the Alpine container
+        if: always()
+        run: docker rm -f "$MUSL_CONTAINER" || true

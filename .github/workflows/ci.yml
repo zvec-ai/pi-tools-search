@@ -65,6 +65,10 @@ jobs:
             node: 24
           - os: windows-latest
             node: 24
+          - os: ubuntu-24.04-arm
+            node: 24
+          - os: windows-11-arm
+            node: 24
     steps:
       - uses: actions/checkout@v7
         with:
@@ -74,6 +78,11 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      # Asks the platform what it can actually run, which is the question the
+      # rest of the unit suite can only answer with an injected host. Costs a
+      # second and no weights: `selectBackend` defers the model import.
+      - name: Check the host resolves a model it can actually run
+        run: npm run check:host
       - run: npm run test:unit
 
   # Extension + index tests against the real zvec native library, using
@@ -95,6 +104,10 @@ jobs:
           - os: macos-latest
             node: 24
           - os: windows-latest
+            node: 24
+          - os: ubuntu-24.04-arm
+            node: 24
+          - os: windows-11-arm
             node: 24
     steps:
       - uses: actions/checkout@v7
@@ -171,3 +184,80 @@ jobs:
           path: ${{ runner.temp }}/package/
           if-no-files-found: error
           retention-days: 1
+
+  # The musl half of the platform claim, and the only job where the fallback is
+  # real rather than injected. `onnxruntime-node` ships `linux/x64` and
+  # `linux/arm64` to every Linux, so a glibc runner resolves the default model
+  # without ever asking which libc it is on — the branch that matters on Alpine
+  # is unreachable everywhere else. `node:22-alpine` has no git, bash or python,
+  # so the job runs on an Ubuntu runner and drives the container over a bind
+  # mount instead of using `container:` with actions/checkout.
+  musl:
+    name: musl (linux-${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      MUSL_CONTAINER: pi-tools-search-musl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Start the Alpine container
+        run: |
+          docker run -d --name "$MUSL_CONTAINER" \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            node:22-alpine sleep infinity
+      - name: Install dependencies
+        run: docker exec -w /work "$MUSL_CONTAINER" npm ci
+      - name: Check the musl host falls back instead of claiming the runtime
+        run: docker exec -w /work "$MUSL_CONTAINER" npm run check:host
+      - name: Run the unit suite
+        run: docker exec -w /work "$MUSL_CONTAINER" npm run test:unit
+      - name: Run the integration suite against the musl zvec binding
+        run: docker exec -w /work "$MUSL_CONTAINER" npm run test:integration
+      - name: Tear down the Alpine container
+        if: always()
+        run: docker rm -f "$MUSL_CONTAINER" || true
+
+  # One stable name for branch protection. The jobs above come and go as runners
+  # are added or retired, and a required check that names a matrix entry has to
+  # be renamed every time one does; this one never moves. `if: always()` so a
+  # cancelled or skipped job is reported as a failure here rather than leaving
+  # the check pending forever.
+  ci:
+    name: ci
+    if: always()
+    needs: [quality, unit, integration, coverage, package-candidate, musl]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          QUALITY: ${{ needs.quality.result }}
+          UNIT: ${{ needs.unit.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+          PACKAGE_CANDIDATE: ${{ needs.package-candidate.result }}
+          MUSL: ${{ needs.musl.result }}
+        run: |
+          status=0
+          for entry in "quality=$QUALITY" "unit=$UNIT" "integration=$INTEGRATION" \
+                       "coverage=$COVERAGE" "package-candidate=$PACKAGE_CANDIDATE" \
+                       "musl=$MUSL"; do
+            if [ "${entry#*=}" != "success" ]; then
+              echo "::error::${entry%%=*} finished as ${entry#*=}"
+              status=1
+            fi
+          done
+          exit "$status"

@@ -27,6 +27,8 @@
  * Registry source: `PI_TOOLS_SEARCH_REGISTRY_SPEC` (`name@version`) installs
  * the published artifact instead of a local tarball, which is how publish.yml
  * proves the release after it lands on npm rather than before.
+ * `NPM_REGISTRY_URL` overrides where the availability poll looks
+ * (default `https://registry.npmjs.org`), matching `release-preflight.ts`.
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -48,11 +50,22 @@ const ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 const INSTALL_TIMEOUT_MS = 600_000;
 
 /**
- * Releases are installed back from the registry after publication. npm metadata
- * takes a few seconds to propagate, so a fresh version can 404 on the first try.
+ * Releases are installed back from the registry after publication.
+ *
+ * npm acknowledges a `publish` before the version is queryable: it opens the
+ * package through a server-side staged-publish placeholder, lands the real
+ * version later (76s for the 0.1.0 bootstrap), and CDN edges keep replaying the
+ * earlier 404 for a while after that. So poll the packument until the version is
+ * actually served, then install. Waiting first also keeps the two failure modes
+ * apart — a slow registry says so by name instead of surfacing as a broken
+ * artifact.
  */
 const REGISTRY_SPEC = process.env.PI_TOOLS_SEARCH_REGISTRY_SPEC?.trim();
-const REGISTRY_INSTALL_ATTEMPTS = 8;
+const REGISTRY = (process.env.NPM_REGISTRY_URL ?? "https://registry.npmjs.org").replace(/\/+$/, "");
+const REGISTRY_WAIT_MS = 600_000;
+const REGISTRY_POLL_MS = 10_000;
+/** Transient install failures only; the availability wait above absorbs the lag. */
+const REGISTRY_INSTALL_ATTEMPTS = 3;
 const REGISTRY_RETRY_MS = 15_000;
 
 /** Synchronous sleep keeps the install flow linear; nothing else runs in this process. */
@@ -157,6 +170,40 @@ function resolveTarball(workDir: string): string {
 }
 
 /**
+ * Blocks until the registry serves `name@version`. A `@next`-style tag has no
+ * version to wait for and returns at once, like `verifyInstalledVersion` skips it.
+ */
+async function waitForRegistryVersion(spec: string): Promise<void> {
+  const at = spec.lastIndexOf("@");
+  const version = spec.slice(at + 1);
+  if (!/^\d/.test(version)) return;
+  const name = spec.slice(0, at);
+  const url = `${REGISTRY}/${name.replace("/", "%2f")}`;
+  const deadline = Date.now() + REGISTRY_WAIT_MS;
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url, { headers: { accept: "application/json" } });
+    if (response.ok) {
+      const packument = (await response.json()) as { versions?: Record<string, unknown> };
+      if (packument.versions?.[version]) {
+        console.log(`[smoke:package] registry serves ${name}@${version}`);
+        return;
+      }
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `${name}@${version} is still not queryable at ${url} after ` +
+          `${REGISTRY_WAIT_MS / 1000}s (last status ${response.status})`,
+      );
+    }
+    console.warn(
+      `[smoke:package] waiting for ${name}@${version} to reach the registry ` +
+        `(attempt ${attempt}, status ${response.status})`,
+    );
+    sleepSync(REGISTRY_POLL_MS);
+  }
+}
+
+/**
  * Install as a dependency, no dev, no peer — exactly Pi's npm topology, so our
  * root `overrides` do NOT apply and the real transitive tree is exercised.
  * `tsx` is added so the consumer can run the package's published `.ts` sources.
@@ -211,6 +258,7 @@ try {
     `${JSON.stringify({ private: true, type: "module" }, null, 2)}\n`,
   );
 
+  if (target.source === "registry") await waitForRegistryVersion(target.spec);
   installConsumer(consumerDir, target.spec, target.source === "registry");
   if (target.source === "registry") verifyInstalledVersion(consumerDir, target.spec);
 
