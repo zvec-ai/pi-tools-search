@@ -51,6 +51,7 @@
     "bench:dataset": "python3 benchmarks/export_dataset.py",
     "bench:e2e": "python3 benchmarks/run_e2e.py",
     "bench:latency": "npx tsx benchmarks/run_latency_scaling.ts",
+    "bench:memory": "node --expose-gc --import tsx benchmarks/run_memory.ts",
     "bench:retrieval": "npx tsx benchmarks/run_retrieval.ts",
     "bench:tokens": "python3 benchmarks/run_token_scaling.py",
     "check": "npm run lint && npm run format:check && npm run typecheck && npm run test:coverage",

@@ -149,7 +149,7 @@ user prompt ─▶ tool_search(query)
 Install it from npm, git, or a local path:
 
 ```bash
-# From npm (once published)
+# From npm
 pi install npm:@zvec/pi-tools-search
 
 # From git
@@ -168,13 +168,51 @@ pi -e npm:@zvec/pi-tools-search
 ```
 
 Pi installs the runtime dependencies (`@zvec/zvec` and `@huggingface/tokenizers`,
-28.9 MB measured) plus `onnxruntime-node` (288 MB of native runtime, an optional
-dependency that npm installs by default — see “Choosing a model” for the
-install without it) and loads `src/index.ts` as an extension. The one optional
-peer is `@huggingface/transformers`, needed only by the transformer models
-(`minilm`, `gemma`, `qwen3`); the two static models, the default `bekko` and
-`potion`, run without it. The extension registers `tool_search`
-and activates it as soon as there is any deferred or MCP tool to search.
+0.5 MB together, plus the prebuilt `@zvec/bindings-<os>-<arch>` they resolve to —
+28 MB on macOS arm64, 31 MB on Windows x64, 41 MB on Linux x64) plus
+`onnxruntime-node` (307.6 MB of native runtime in one tarball that carries every
+platform's binary; an optional dependency that npm installs by default — see
+“Choosing a model” for the install without it) and loads `src/index.ts` as an
+extension. The one optional peer is `@huggingface/transformers`, needed only by
+the transformer models (`minilm`, `gemma`, `qwen3`); the two static models, the
+default `bekko` and `potion`, run without it. The extension registers
+`tool_search` and activates it as soon as there is any deferred or MCP tool to
+search.
+
+> [!NOTE]
+> npm 11.6 and newer block dependency install scripts by default, so the install
+> prints `install-scripts … @zvec/zvec … onnxruntime-node`. That warning is
+> harmless here: `@zvec/zvec` takes its native binding from the prebuilt
+> `@zvec/bindings-<os>-<arch>` optional dependency, and `onnxruntime-node` ships
+> every platform binary inside its tarball under `bin/napi-v6/`, so neither needs
+> its script to run. Verified on npm 11.19 (Windows) and 12.0 (Linux).
+>
+> The install resolves through whatever registry npm is configured with, and
+> mirrors trail npmjs.org for a freshly published version. If the package cannot
+> be resolved yet, point that install back at the source with
+> `npm_config_registry=https://registry.npmjs.org`.
+
+> [!NOTE]
+> Pi ships its own `tool_search` as a replaceable extension, so the first start after
+> installing this package prints:
+>
+> ```
+> Extension …/@zvec/pi-tools-search/src/index.ts registers tool `tool_search`, so
+> built-in extension `tool-search` was not loaded.
+> ```
+>
+> It is the expected outcome, not a broken install: Pi keeps one registration per
+> tool name, and the built-in BM25 ranker is the one that steps aside. The line can
+> show up twice — once under `[Extension issues]`, once as a `Warning:` — but it is
+> a single diagnostic. `/pi-tools-status` reports `zvec hybrid …` rather than
+> `BM25 fallback` when the extension really took over.
+>
+> To silence it, turn off `tool-search` under Built-in extensions in `pi config`, or
+> add `"-builtin:tool-search"` to the `extensions` array in
+> `~/.pi/agent/settings.json` (`-` force-excludes a path). Leaving the built-in
+> enabled costs nothing but the line, and gives you a searcher back if the package
+> ever fails to load. `PI_TOOLS_SEARCH=off` is not the switch for this: it ranks with
+> the bundled BM25 but keeps the registration, so the line stays.
 
 > [!NOTE]
 > On the **first search**, the default model
@@ -191,15 +229,20 @@ and activates it as soon as there is any deferred or MCP tool to search.
 
 Windows (x64, arm64), Linux (x64, arm64, glibc and musl) and macOS (arm64) each
 have a prebuilt `@zvec/zvec` binding, so nothing compiles on install. CI runs
-the unit and integration suites and the real-model smoke test on
-`ubuntu-latest`, `macos-latest` and `windows-latest`; Node 22.19 or newer, the
-same floor Pi sets.
+the unit and integration suites on `ubuntu-latest`, `ubuntu-24.04-arm`,
+`macos-latest`, `windows-latest` and `windows-11-arm`, and again inside
+`node:22-alpine` so the musl path below runs on real musl; the real-model smoke
+test covers the three mainstream runners, and a twice-daily workflow installs
+the published package back from npm on all of those plus `macos-15-intel`. Node
+22.19 or newer, the same floor Pi sets.
 
-One dependency has gaps: `onnxruntime-node` publishes no `darwin-x64` or musl
-binary. On Intel macOS and Alpine the default `bekko` cannot run, so the first
-search switches to `potion` — 34 MB, no native runtime, English-only vocabulary
-— and prints one warning saying why. `EMBED_MODEL=potion` states it up front;
-`EMBED_MODEL=bekko` on such a machine fails loudly instead of swapping silently.
+One dependency has gaps: `onnxruntime-node` publishes no `darwin-x64` binary and
+no musl build — its `linux/*` bindings are glibc-linked, and the file is present
+on Alpine anyway, so only the libc says whether it can load. On Intel macOS and
+Alpine the default `bekko` cannot run, so the first search switches to `potion`
+— 34 MB, no native runtime, English-only vocabulary — and prints one warning
+saying why. `EMBED_MODEL=potion` states it up front; `EMBED_MODEL=bekko` on such
+a machine fails loudly instead of swapping silently.
 
 ### Try it with a demo tool set
 
@@ -398,7 +441,7 @@ time, while `bekko`, MiniLM, `gemma` and `qwen3` get all three — which is why
 `bekko`, not `potion`, is the default. `gemma` is the strongest of them
 (gold scores 0.71 / 0.76 / 0.77 against MiniLM's 0.36 / 0.51 / 0.24 and `bekko`'s
 0.21 / 0.23 / 0.28); `bekko` is the cheapest that still works (57 MB). If the
-288 MB native runtime is what you are protecting, `EMBED_MODEL=potion` is the
+307.6 MB native runtime is what you are protecting, `EMBED_MODEL=potion` is the
 smallest install that still embeds; otherwise `bekko` is the better table.
 
 Slash command: `/pi-tools-status` prints the current backend (`zvec hybrid
@@ -499,12 +542,54 @@ the Transformer costs.
 **The default is therefore `bekko`**: 256-d, 57 MB of weights, Chinese works, a
 ~1 s build and 3.7 ms per query — 0.41pp R@4 above `potion` and inside the noise
 at R@1 and R@8, but able to embed a Chinese query at all. What it costs is a
-native runtime: `onnxruntime-node` (288 MB) is an optional dependency that npm
-installs by default, so `pi install` measures ~317 MB — the one number to weigh
-before installing. `EMBED_MODEL=potion` (34 MB of weights, no native runtime) is
-the fallback for a machine that cannot run it, and `minilm` / `gemma` / `qwen3`
-remain one peer (`npm i @huggingface/transformers`) and one `EMBED_MODEL` away
-when R@1 is the budget.
+native runtime: `onnxruntime-node` (307.6 MB unpacked, 110 MB to download) is an
+optional dependency that npm installs by default, so `pi install` measures ~340 MB
+on disk from ~122 MB of download — ~350 MB and ~126 MB on Linux x64, whose zvec
+binding is the largest. That is the one number to weigh before installing, and
+[Memory](#memory) below is the other one: the same runtime is ~360 MB of resident
+memory once a session is searching.
+`EMBED_MODEL=potion` (34 MB of weights, no native runtime) is the fallback for a
+machine that cannot run it, and `minilm` / `gemma` / `qwen3` remain one peer
+(`npm i @huggingface/transformers`) and one `EMBED_MODEL` away when R@1 is the
+budget.
+
+<a id="memory"></a>
+
+### Memory
+
+Disk is not the whole price. `benchmarks/run_memory.ts` measures the resident set
+of a process that has *already loaded Pi* (~236 MB — the honest baseline, since
+this extension is loaded into Pi rather than running beside it), then installs it
+over the 1,094-tool BFCL corpus and searches that. macOS arm64, Node 22.19,
+`--expose-gc`, two collections before every reading:
+
+| stage | `bekko` (default) | `potion` |
+|---|---|---|
+| extension module graph | +13 MB | +12 MB |
+| embedding model | **+245 MB** | **+110 MB** |
+| zvec collection over 1,094 tools (13 MB on disk) | ~+90 MB | ~+80 MB |
+| **steady RSS over the Pi baseline** | **+340 to +375 MB** | **+200 MB** |
+| …of which V8 `heapUsed` | +35 MB | +17 MB |
+| …of which `external + arrayBuffers` | **+0.1 MB** | +130 MB |
+
+The last two rows are the point: only ~35 MB of the default's footprint is
+JavaScript. The rest is native — ONNX Runtime and the 52 MB INT8 graph for
+`bekko`, a 130 MB `ArrayBuffer` for `potion`'s safetensors table, plus the zvec
+collection — and `process.memoryUsage().external` sees almost none of it, because
+a `dlopen`'d C++ allocator never reports back to V8. `potion` reads its weights
+in JS and so does report them (+130 MB); `bekko` hands the same job to ONNX and
+reports +0.1 MB against +245 MB of RSS. A footprint claim built on `memoryUsage()`
+alone understates the default model by three orders of magnitude, so RSS is the
+only number quoted here — and these are macOS-arm64 numbers, since another
+platform's ONNX and zvec binaries size differently.
+
+Searching does not grow it. The corpus is memoized (`src/corpus.ts`), so a session
+that connects no new MCP server rebuilds no document text between queries: 1,200
+distinct queries end **+3 MB** over the first search, inside the ±20 MB run-to-run
+spread of the build itself. The same run with the corpus rebuilt on every call —
+what Pi's fresh-objects-per-call `getAllTools()` used to cost — ended **+69 MB**
+and peaked 84 MB higher. Neither is a leak: `index.search()` called 325× directly,
+with no extension above it, moves RSS 1.5 MB.
 
 <a id="limitations"></a>
 
@@ -521,6 +606,12 @@ when R@1 is the budget.
   stores beyond `PI_TOOLS_SEARCH_KEEP` (5 by default, oldest directory mtime
   first) are swept; the live one and anything touched in the last minute are
   never deleted.
+- **It costs ~360 MB of resident memory.** On the 1,094-tool corpus the default
+  `bekko` adds +340 to +375 MB of RSS to a Pi session — ~245 MB of it ONNX Runtime
+  and the INT8 graph, ~90 MB the zvec collection — and `EMBED_MODEL=potion` ~200 MB.
+  Almost none of that is V8 heap, so no `--max-old-space-size` reaches it, and a
+  corpus an order of magnitude smaller is the only real lever
+  (see [Memory](#memory)).
 - **Token savings depend on corpus size.** They are dramatic at hundreds of tools
   and modest below ~100 (where the built-in already suffices for English).
 - **English-only benchmark.** The multilingual capability is structural
@@ -533,10 +624,10 @@ when R@1 is the budget.
   four characters and costs 2.3× the store, so it is an option
   (`openOrBuild(..., { fts })`) rather than the default.
 - **It overrides Pi's built-in `tool_search`.** Pi lets an extension register a tool
-  under a built-in's name; the extension wins without a warning, and the MCP
-  extension keeps activating `tool_search` because this registration declares
-  `reachesTools`. The name is the key, so do not install a second searcher beside
-  it.
+  under a built-in's name, and this one wins; Pi mentions the swap in a startup line
+  (see [Install](#install)), and the MCP extension keeps activating `tool_search`
+  because this registration declares `reachesTools`. The name is the key, so do not
+  install a second searcher beside it.
 - **The model-facing description is not Pi's.** `query` asks the model to pass the
   request through as written, because the index matches the user's own nouns; Pi's
   asks for a "search query". And a `limit` that is not a positive integer falls back
@@ -577,6 +668,7 @@ src/
   static-onnx.ts  static models with an ONNX graph (bekko), loads onnxruntime on demand
   model.ts        embedding model id + EmbedFn type
   document.ts     two views: name + name_words + description + schema (+ namespace), and the same text with property names only
+  corpus.ts       the searchable corpus, memoized: Pi reports fresh objects per call, so the comparison is by content
   signature.ts    corpus signature (the index cache key)
   sparse.ts       TF-IDF + CJK-bigram sparse vectors (legacy ablation, no longer indexed)
   fusion.ts       min-max normalization + weighted score fusion over N lists

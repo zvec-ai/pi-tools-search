@@ -114,7 +114,7 @@ Pi 自带的 `tool_search` 用 Okapi BM25 给延迟加载和 MCP 工具排序。
 可从 npm、git 或本地路径安装：
 
 ```bash
-# 从 npm（发布后）
+# 从 npm
 pi install npm:@zvec/pi-tools-search
 
 # 从 git
@@ -132,11 +132,40 @@ pi install ./pi-tools-search
 pi -e npm:@zvec/pi-tools-search
 ```
 
-Pi 会装运行时依赖（`@zvec/zvec` 和 `@huggingface/tokenizers`，实测 28.9 MB）以及
-`onnxruntime-node`（288 MB 原生运行时，作为 optional dependency 由 npm 默认安装；不要它的装法见
-「选择模型」），然后把 `src/index.ts` 当扩展加载。唯一的可选 peer 是 `@huggingface/transformers`，
-只有 transformer 类模型（`minilm`、`gemma`、`qwen3`）要它；两个静态模型（默认的 `bekko` 和
-`potion`）不用装。扩展注册 `tool_search`，一旦有 deferred 或 MCP 工具可搜就激活它。
+Pi 会装运行时依赖（`@zvec/zvec` 和 `@huggingface/tokenizers`，合计 0.5 MB，加上它们解析到的预编译
+`@zvec/bindings-<os>-<arch>`：macOS arm64 28 MB、Windows x64 31 MB、Linux x64 41 MB）以及
+`onnxruntime-node`（307.6 MB 原生运行时，一个 tarball 里装着全部平台的二进制；作为 optional
+dependency 由 npm 默认安装，不要它的装法见「选择模型」），然后把 `src/index.ts` 当扩展加载。
+唯一的可选 peer 是 `@huggingface/transformers`，只有 transformer 类模型（`minilm`、`gemma`、
+`qwen3`）要它；两个静态模型（默认的 `bekko` 和 `potion`）不用装。扩展注册 `tool_search`，
+一旦有 deferred 或 MCP 工具可搜就激活它。
+
+> [!NOTE]
+> npm 11.6 起默认拦截依赖的 install 脚本，安装时会打印
+> `install-scripts … @zvec/zvec … onnxruntime-node`。这里的警告无害：`@zvec/zvec` 的原生
+> binding 来自预编译的 `@zvec/bindings-<os>-<arch>` optional dependency，`onnxruntime-node`
+> 的 tarball 里自带全部平台二进制（`bin/napi-v6/`），两者都不需要跑脚本。已在 npm 11.19
+> （Windows）与 12.0（Linux）上验证。
+>
+> 安装走的是 npm 当前配置的 registry，而镜像对新发布的版本会有同步延迟。若暂时解析不到，
+> 用 `npm_config_registry=https://registry.npmjs.org` 把这次安装指回源站。
+
+> [!NOTE]
+> Pi 自带的 `tool_search` 本身就是一个可被替换的扩展，所以装完第一次启动会打印：
+>
+> ```
+> Extension …/@zvec/pi-tools-search/src/index.ts registers tool `tool_search`, so
+> built-in extension `tool-search` was not loaded.
+> ```
+>
+> 这是预期结果，不是装坏了。Pi 一个工具名只留一个注册，给内置的 BM25 ranker 让路的就是它。
+> 这行可能出现两次——一次在 `[Extension issues]` 里，一次是 `Warning:` 行——其实是同一条诊断。
+> 想确认它真的接手了，看 `/pi-tools-status` 的 `Backend` 是 `zvec hybrid …` 还是 `BM25 fallback`。
+>
+> 想去掉这行：`pi config` → Built-in extensions 里关掉 `tool-search`，或者在
+> `~/.pi/agent/settings.json` 的 `extensions` 里加 `"-builtin:tool-search"`（`-` 前缀表示强制排除）。
+> 留着也没坏处，只多这一行；包哪天整个加载失败，内置的那个还在。别指望 `PI_TOOLS_SEARCH=off`：
+> 它只把排序换成包内自带的 BM25，注册照旧，提示也照旧。
 
 > [!NOTE]
 > **首次检索时**，默认模型（`hotchpotch/bekko-static-embedding-v1`，52 MB 的 INT8 图 + 5 MB
@@ -150,14 +179,17 @@ Pi 会装运行时依赖（`@zvec/zvec` 和 `@huggingface/tokenizers`，实测 2
 
 Windows（x64、arm64）、Linux（x64、arm64，glibc 与 musl）、macOS（arm64）都有
 `@zvec/zvec` 的预编译 binding，安装时不编译任何东西。CI 在 `ubuntu-latest`、
-`macos-latest`、`windows-latest` 上跑单测、集成测试和真实模型 smoke；Node
-22.19 起，和 Pi 自己的门槛一致。
+`ubuntu-24.04-arm`、`macos-latest`、`windows-latest`、`windows-11-arm` 上跑单测和
+集成测试，并在 `node:22-alpine` 里再跑一遍，让下面的 musl 分支落在真正的 musl 上；
+真实模型 smoke 覆盖三个主流 runner，另有一个每天两次的 workflow 把已发布的包从 npm
+装回来，在上述平台外加 `macos-15-intel` 上验证。Node 22.19 起，和 Pi 自己的门槛一致。
 
-一个依赖有缺口：`onnxruntime-node` 不发布 `darwin-x64` 和 musl 的二进制。在
-Intel Mac 和 Alpine 上，默认的 `bekko` 跑不起来，第一次检索会自动换成
-`potion`（34 MB、不需要本地运行时、纯英文词表），并打印一行说明原因的 warning。
-`EMBED_MODEL=potion` 可以提前说清楚；在这类机器上写 `EMBED_MODEL=bekko`
-会直接报错，而不是悄悄换掉。
+一个依赖有缺口：`onnxruntime-node` 不发布 `darwin-x64` 的二进制，也没有 musl 版本
+——它的 `linux/*` binding 链接的是 glibc，而文件在 Alpine 上照样存在，所以只有
+libc 能说明它到底能不能加载。在 Intel Mac 和 Alpine 上，默认的 `bekko` 跑不起来，
+第一次检索会自动换成 `potion`（34 MB、不需要本地运行时、纯英文词表），并打印一行
+说明原因的 warning。`EMBED_MODEL=potion` 可以提前说清楚；在这类机器上写
+`EMBED_MODEL=bekko` 会直接报错，而不是悄悄换掉。
 
 ### 用演示工具集试用
 
@@ -320,7 +352,7 @@ Matryoshka 中的 256 维）。两个都只要一秒左右，查询都在 4 ms �
 回退模型差在哪也摆出来：**`potion` 的词表里没有中文。** smoke 夹具的三条中文提问，它一次都进不了
 top-1，而 `bekko`、MiniLM、`gemma`、`qwen3` 三条全中——这就是默认选 `bekko` 的原因。其中 `gemma`
 最强（正确工具得分 0.71 / 0.76 / 0.77，MiniLM 是 0.36 / 0.51 / 0.24，`bekko` 是 0.21 / 0.23 / 0.28），
-`bekko` 是能用的里面最便宜的（57 MB）。如果真正想避开的是那 288 MB 原生运行时，就设
+`bekko` 是能用的里面最便宜的（57 MB）。如果真正想避开的是那 307.6 MB 原生运行时，就设
 `EMBED_MODEL=potion`；否则 `bekko` 是更好的表。
 
 斜杠命令：`/pi-tools-status` 打印当前后端（`zvec hybrid d0.2/n0.4/s0.4`，`PI_TOOLS_SEARCH_NAME_VIEW=0` 时是
@@ -398,10 +430,44 @@ ngram(4–4) 索引在 pool 16 下 Recall@1 是 61.5%，默认 pool 64 下 62.7%
 
 **所以默认是 `bekko`**：256 维、57 MB 权重、中文可用、建索引约一秒、单次查询 3.7 ms——R@4 比
 `potion` 高 0.41pp，R@1 和 R@8 在噪声内，但它至少能把中文问题嵌出来。代价是一份原生运行时：
-`onnxruntime-node`（288 MB）是 npm 默认安装的 optional dependency，所以 `pi install` 实测约 317 MB
-——装之前只需要权衡这一个数字。跑不了它的机器设 `EMBED_MODEL=potion`（34 MB 权重、零原生运行时）；
+`onnxruntime-node`（解压 307.6 MB、下载 110 MB）是 npm 默认安装的 optional dependency，所以
+`pi install` 实测落盘约 340 MB、下载约 122 MB（Linux x64 约 350 MB / 126 MB，它的 zvec binding 最大）
+——装之前要权衡的是这个数字，另一个是下面的[内存](#memory)：同一份运行时，会话开始检索后约占
+360 MB 常驻内存。跑不了它的机器设 `EMBED_MODEL=potion`（34 MB 权重、零原生运行时）；
 如果预算花在 R@1 上，`minilm` / `gemma` / `qwen3` 也只差一个 peer（`npm i @huggingface/transformers`）
 和一个 `EMBED_MODEL`。
+
+<a id="memory"></a>
+
+### 内存
+
+磁盘不是全部代价。`benchmarks/run_memory.ts` 测的是**已经加载完 Pi 的进程**的常驻内存
+（约 236 MB——这才是诚实的基线，因为这个扩展是被加载*进* Pi 的，不是跑在它旁边），然后在同一个
+进程里装上扩展、按 1,094 个工具的 BFCL 语料建索引并检索。macOS arm64、Node 22.19、
+`--expose-gc`，每次读数前做两轮 GC：
+
+| 阶段 | `bekko`（默认） | `potion` |
+|---|---|---|
+| 扩展模块图 | +13 MB | +12 MB |
+| 向量模型 | **+245 MB** | **+110 MB** |
+| 1,094 个工具的 zvec collection（磁盘 13 MB） | 约 +90 MB | 约 +80 MB |
+| **稳态 RSS（相对 Pi 基线）** | **+340 ~ +375 MB** | **+200 MB** |
+| ……其中 V8 `heapUsed` | +35 MB | +17 MB |
+| ……其中 `external + arrayBuffers` | **+0.1 MB** | +130 MB |
+
+最后两行才是重点：默认配置里只有约 35 MB 是 JavaScript。其余都是原生内存——`bekko` 是 ONNX
+Runtime 加那张 52 MB 的 INT8 图，`potion` 是一个 130 MB 的 `ArrayBuffer`（safetensors 表），
+再加 zvec collection——而 `process.memoryUsage().external` 几乎看不到它们，因为 `dlopen` 进来的
+C++ 分配器从不向 V8 汇报。`potion` 用 JS 读权重，所以如实报了 +130 MB；`bekko` 把同一件事交给
+ONNX，于是 RSS 涨了 +245 MB，`external` 只涨了 +0.1 MB。只看 `memoryUsage()` 得出的内存结论，
+会把默认模型低估三个数量级，所以这里只引用 RSS——而且这些是 macOS arm64 的数字，换个平台，
+ONNX 和 zvec 的二进制大小都不一样。
+
+检索不会让它继续长。语料是带记忆化的（`src/corpus.ts`），只要会话没有连上新的 MCP server，
+两次查询之间就不会重新拼任何文档文本：1,200 条不同查询跑完，相对首次检索只多 **+3 MB**，落在
+建索引本身 ±20 MB 的运行间波动里。同一轮如果每次调用都重建语料——也就是 Pi 那个每次都返回全新
+对象数组的 `getAllTools()` 以前要付的代价——会多 **+69 MB**，峰值还高 84 MB。两者都不是泄漏：
+不经扩展、直接循环调 `index.search()` 325 次，RSS 只动 1.5 MB。
 
 <a id="limitations"></a>
 
@@ -413,6 +479,10 @@ ngram(4–4) 索引在 pool 16 下 Recall@1 是 61.5%，默认 pool 64 下 62.7%
   之后走缓存。目前没有增量更新：语料一变就整表重建。旧索引不会立刻丢，切回某个模型或工具集时
   还能直接复用；超出 `PI_TOOLS_SEARCH_KEEP`（默认 5 份，按目录改动时间从新到旧）才会被清掉，
   正在用的和一分钟内动过的永远不删。
+- **它会吃掉约 360 MB 常驻内存。** 1,094 个工具的语料下，默认 `bekko` 给一个 Pi 会话多加
+  +340 ~ +375 MB RSS——其中约 245 MB 是 ONNX Runtime 和那张 INT8 图，约 90 MB 是 zvec
+  collection；`EMBED_MODEL=potion` 约 200 MB。这些几乎都不在 V8 堆里，所以调
+  `--max-old-space-size` 管不到，真正的杠杆只有把语料缩小一个数量级（见[内存](#memory)）。
 - **省多少 token 看语料规模。** 几百个工具时很明显；不到一百个时差别不大，英文场景下内置 BM25
   本来也够用。
 - **基准只有英文。** 多语言能力是结构性的（分词器 + 向量模型），BFCL 的数字没有量化它。
@@ -420,9 +490,9 @@ ngram(4–4) 索引在 pool 16 下 Recall@1 是 61.5%，默认 pool 64 下 62.7%
   标识符当成一个 token（查 `mail` 打不中 `send_email`）。换成 ngram(4–4) 就能命中，BFCL 上
   R@1 高 2.4pp（pool 16）/ 1.9pp（默认 64），R@8 持平；但四个字符以下的中文查询会全部落空，
   索引体积也涨到 2.3 倍，所以只做成参数（`openOrBuild(..., { fts })`），不默认开。
-- **它会顶替 Pi 内置的 `tool_search`。** Pi 允许扩展用内置工具的名字注册，扩展直接生效，不会警告；
-  MCP 扩展也照旧会激活 `tool_search`，因为这次注册声明了 `reachesTools`。名字就是唯一标识，
-  所以不要再装第二个搜索器。
+- **它会顶替 Pi 内置的 `tool_search`。** Pi 允许扩展用内置工具的名字注册，装上这个之后赢的是它；
+  Pi 会在启动时提一句内置的没加载（见[安装](#install)），MCP 扩展也照旧会激活 `tool_search`，
+  因为这次注册声明了 `reachesTools`。名字就是唯一标识，所以不要再装第二个搜索器。
 - **给模型看的描述不是 Pi 那份。** `query` 要求模型把用户原话传进来，因为索引匹配的就是用户自己的
   名词；Pi 那份写的是 “search query”。另外 `limit` 传了非正整数时这里回落到 8，Pi 是直接报错。
 - **远程后端会把数据发出去。** `PI_TOOLS_SEARCH_EMBEDDER=bailian` 每次建索引把每个可检索工具的名称、描述和
@@ -459,6 +529,7 @@ src/
   static-onnx.ts  带 ONNX 图的静态模型（bekko），按需加载 onnxruntime
   model.ts        向量模型 id + EmbedFn 类型
   document.ts     两份视图：name + name_words + description + schema（外加 namespace，有的话），以及只保留属性名的同构文本
+  corpus.ts       可检索语料，带记忆化：Pi 每次调用都返回全新对象，所以按内容比较
   signature.ts    语料签名（索引缓存键）
   sparse.ts       TF-IDF + CJK-bigram 稀疏向量（仅作消融，已不再建索引）
   fusion.ts       min-max 归一化 + N 路加权分数融合

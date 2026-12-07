@@ -106,7 +106,7 @@ In five sentences:
    retrieval hit (93.5% against 85.8%), with no API key, no round trip and no tool
    description leaving the machine. The dependency-free `potion-code 16M` table —
    same 256-d static shape, no `onnxruntime-node` installed at all — reaches 81.3%,
-   0.6pp under the default and inside the noise [−1.9, +0.7], so the 288 MB runtime
+   0.6pp under the default and inside the noise [−1.9, +0.7], so the 307.6 MB runtime
    buys the vocabulary (potion's table is English-only), not the score. Local Qwen3
    0.6B reaches 82.3% and the remote `qwen3.7-text-embedding` 82.8%, but the last
    0.9pp between the default and the endpoint is inside the noise while its
@@ -1311,7 +1311,7 @@ model load (local Qwen3 section below), not the rank.
 
 The potion row prices the runtime rather than the model. It is the same 256-d
 static shape as Bekko, read out of a `safetensors` file by plain JavaScript
-instead of an ONNX graph run by `onnxruntime-node`, so the 288 MB native runtime
+instead of an ONNX graph run by `onnxruntime-node`, so the 307.6 MB native runtime
 is not installed at all. Against Bekko it is **−0.6pp** of accuracy [−1.9, +0.7]
 (60 wins / 70 losses) — inside the noise, and the same sign as §5.5's offline
 R@1 (61.3 against 61.5) — while its hit rate reads +1.2pp [+0.1, +2.3] (58 / 37),
@@ -1713,6 +1713,92 @@ overall, and `live_simple` is where it adds least", not "dense is free".
 | 0.60 | 82.7 / 89.8 / **0.7018** | 82.0 / 89.1 / 0.6943 |
 | 0.75 | 79.1 / 87.5 / 0.6775 | 80.0 / 88.0 / 0.6690 |
 
+## 9. Resident memory
+
+Every other section prices a query in tokens or milliseconds. This one prices the
+session in pages, because the extension loads a native runtime and a native
+collection into Pi's own process, and neither shows up in a latency table.
+
+`benchmarks/run_memory.ts` measures the way the extension is actually used: in a
+process that has *already loaded Pi*. It is the one section whose numbers are its
+own stdout rather than a `results/*.json` file, because a memory profile is a
+property of one process and cannot be merged across runs. That baseline is the whole method —
+`src/index.ts` imports `getAgentDir` at runtime, so measuring from an empty
+`node` charges the extension for ~150 MB of Pi's module graph that a real session
+has already paid for. Both origins are printed; every number below is against the
+Pi one.
+
+macOS (darwin 24.6.1, arm64), Node v22.19.0, `--expose-gc`, the 1,094-tool BFCL
+corpus, two collections before each reading so the heap column says what is live
+rather than what has not been swept yet:
+
+| stage | `bekko` (default) | `potion` |
+|---|---|---|
+| `node` + `tsx` loader | 87 MB | 81 MB |
+| Pi host loaded — **the baseline** | 236 MB | 234 MB |
+| extension module graph | +13 MB | +12 MB |
+| model loaded, one text embedded (256-d) | **+245 MB** | **+110 MB** |
+| …then 1,094 more texts embedded | +0.4 MB | +0.0 MB |
+| first `tool_search` — model + collection built | +327 MB | +190 MB |
+| …of which the collection (13 MB on disk, §5.5) | ~+90 MB | ~+80 MB |
+| steady, after 1,200 distinct queries | **+342 MB** | **+200 MB** |
+| …of which V8 `heapUsed` | +37 MB | +17 MB |
+| …of which `external + arrayBuffers` | **+0.1 MB** | +130 MB |
+
+### `external` is the trap
+
+`potion` reads its 34 MB safetensors table into a JS `ArrayBuffer`, so it reports
+honestly: +130 MB of `external + arrayBuffers` against +110 MB of RSS. `bekko`
+hands the same job to ONNX Runtime, a `dlopen`'d C++ library that allocates from
+its own arena and never tells V8 — **+245 MB of RSS against +0.1 MB of
+`external`**. A footprint claim built on `memoryUsage()` alone therefore
+understates the shipped default by three orders of magnitude while looking
+*accurate* for the fallback, which is the worst combination: the one model that
+measures clean is not the one that ships. RSS covers both, so RSS is the only
+number reported here. It is also the only one that is platform-specific — these
+are macOS-arm64 binaries, and another platform's ONNX and zvec size differently.
+
+Embedding is flat rather than per-text: the 1,094 texts after the first cost
++0.4 MB, so a model's price is its runtime and its weights, not the work done
+with them. The collection is the other native block — a 13 MB store holding
+1,094 × 2 × 256-d vectors plus the FTS index, resident at ~90 MB.
+
+### Long sessions, and the corpus memo
+
+The build stage carries ±20 MB of run-to-run spread, so what a long session costs
+is best read as the growth *from the first search to the steady one*. That growth
+was not flat until the corpus was memoized (`src/corpus.ts`). Pi's
+`getAllTools()` is `Array.from(this._toolDefinitions.values()).map(…)`: a fresh
+array of fresh objects per call, with nothing an extension can hold a reference
+to. Every `tool_search` therefore re-concatenated all 1,094 tools' names,
+descriptions, schema text and namespaces into two document strings each — about
+4 MB of short-lived strings per query — and re-hashed them all again for the
+store signature. V8 grew the heap to suit and did not give the pages back.
+
+| queries after the first | corpus rebuilt per call | corpus memoized |
+|---|---|---|
+| 300 | +61 MB | +25 MB |
+| 1,200 | +69 MB | **+3 MB** |
+| peak RSS over the Pi baseline (1,200) | +448 MB | +364 MB |
+| steady RSS over the Pi baseline (1,200) | +426 MB | +342 MB |
+
+The memoized column is inside the build's own ±20 MB noise, so it reads as flat;
+the rebuilt column grows with the query count. Neither is a leak — calling
+`index.search()` 325× in a loop, with no extension above it, moves RSS +1.5 MB,
+so the collection does not accumulate per query. What grew was the caller's
+garbage.
+
+The harness also loads every tool it finds, so by the end `overFetch` is
+`max(16, 8 + 1095, 64)` and each query asks the index for the whole corpus back.
+That is a recall knob behaving as designed (§5, "The candidate pool was the
+ceiling") and its allocations are collected — but it is why the memoized column
+is +3 MB rather than +0.
+
+One measurement this cannot make: an ONNX session and a tokenizer cannot be
+unloaded, so a second configuration in one process would report the first one's
+floor as its own. Every row above is its own `node` invocation, and `--model-only`
+splits the model from the collection without building a store.
+
 ## Real bugs found and fixed during benchmarking
 
 The first benchmark run **silently degraded to BM25** on 1,094 tools:
@@ -2070,6 +2156,18 @@ BAILIAN_API_KEY=… PI_BIN=$(command -v pi) PI_MODEL=qwen3.8-max \
 #      a key. `zvecqwen` is the only arm that needs BAILIAN_API_KEY; drop it from
 #      --modes for a local-only table, and drop `zveclocalqwen` too to run on the
 #      default Bekko table with no other download.
+
+# 7) Resident memory (§9). One process per configuration — an ONNX session and a
+#    tokenizer cannot be unloaded, so a second model in the same process would
+#    report the first one's floor as its own. --model-only prices the weights and
+#    the runtime without building a store; --queries sizes the long-session
+#    growth; pointing --store at a directory a previous run kept measures the
+#    warm reopen instead of the build.
+node --expose-gc --import tsx benchmarks/run_memory.ts
+node --expose-gc --import tsx benchmarks/run_memory.ts --model potion --queries 1200
+node --expose-gc --import tsx benchmarks/run_memory.ts --model-only
+#    -> stdout only: a stage table, both origins (Pi host / bare node), and the
+#       peak RSS sampled while searching. Nothing lands in benchmarks/results/.
 ```
 
 Environment: macOS (darwin 24.6.1, arm64), Node v22.19.0,
@@ -2112,6 +2210,7 @@ the runtime).
 | `run_badcases.ts` | Every @8 miss at the shipped config: bucket, per-channel rank, score gap, cause partition, and the baseline's answer to the same query (§5) |
 | `run_head.ts` | Head-only levers at the shipped pool: second document view, description-twice, FTS without parameters, idf name boost, name-only store, head re-rank (§5.1) |
 | `run_params.ts` | Which half of the parameter block carries the signal: property names only vs truncated parameter text, per channel, the parity-safe 0.20/0.40/0.40 packet, and the same packet re-measured through the shipped `openOrBuild` + `search()` path (§5.2) |
+| `run_memory.ts` | Resident memory: the stage table behind §9, one process per model, against a Pi-loaded baseline |
 | `run_e2e.py` | End-to-end tokens/accuracy (three loading modes, real Pi sessions; `PI_BIN` pins the binary, `--only`/`--redo` repair rows in place; the five `--modes` arms differ only in the ranker — Pi's BM25, default Bekko, dependency-free potion-code 16M, local Qwen3 0.6B, remote `bailian` — so they are one-variable comparisons) |
 | `pi-baseline.ts` | Locates the installed Pi's `tool_search` module for the baseline |
 | `cross-encoder.ts` / `bailian-embedder.ts` | The second-stage CE wrapper (cache-dir aware, q8 by default) and the HTTP embedder behind the `embed: "bailian"` rows |

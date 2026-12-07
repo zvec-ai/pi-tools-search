@@ -38,6 +38,7 @@ Run the pieces individually when iterating:
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run test:unit` | Pure-logic tests (no native library, no model) |
 | `npm run test:integration` | Extension + index tests against the real zvec library |
+| `npm run check:host` | Prints what the ONNX runtime probe reports for this machine and fails if the default model is not one it can run; CI runs it on every runner, where it is the only check that reaches the musl and `darwin-x64` branches for real |
 | `npm run smoke` | **Opt-in**, real-model end-to-end; downloads ~470 MB on first run |
 | `npm run smoke:package` | **Opt-in**, packs the tarball, installs it as a dependency the way Pi does, runs the real model and exits via `process.exit` |
 
@@ -69,6 +70,7 @@ src/
   embedder.ts             dense embeddings via transformers.js (lazy-loaded)
   model.ts                embedding model id + EmbedFn type (the injection seam)
   document.ts             byte-identical port of Pi's createToolSearchDocument
+  corpus.ts               the searchable corpus, memoized across calls (Pi returns fresh objects every time)
   signature.ts            corpus signature (the index cache key)
   sparse.ts               TF-IDF + CJK-bigram sparse vectors
   fusion.ts               min-max normalization + weighted score fusion
@@ -82,7 +84,7 @@ scripts/smoke.ts          opt-in real-model smoke test (two processes, repo inst
 scripts/smoke-package.ts  opt-in consumer smoke test (packed tarball, process.exit)
 ```
 
-Keep the pure logic (`signature`, `fusion`, `sparse`, `document`, `bm25`) free of
+Keep the pure logic (`signature`, `fusion`, `sparse`, `document`, `corpus`, `bm25`) free of
 native-library and network imports so the unit tests stay fast and hermetic. The
 embedding function is injected through `IndexBuildOptions.embedFn`, which is how
 the tests and benchmarks drive the index with deterministic vectors.
