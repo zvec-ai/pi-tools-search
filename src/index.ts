@@ -67,11 +67,11 @@
  */
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { type ExtensionAPI, type ToolInfo, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { bm25Rank, type RankMatch } from "./bm25.ts";
 import { keySource, loadConfig, mergeEnv } from "./config.ts";
-import { buildDocument, buildNameDocument } from "./document.ts";
+import { createCorpusMemo, isSearchable } from "./corpus.ts";
 import { ZvecToolIndex, storeSignature, type IndexBuildOptions } from "./zvec-index.ts";
 import { type ToolDocument } from "./signature.ts";
 import { localBackend, selectBackend, type EmbedderBackend } from "./backend.ts";
@@ -90,33 +90,6 @@ const PRUNE_GRACE_MS = 60_000;
 const STORE_DIR = /^index-[0-9a-z]+$/;
 /** The sidecar written next to each store directory. */
 const META_FILE = /^index-[0-9a-z]+\.meta\.json$/;
-
-/** Pi searches codemode and deferred tools; direct tools are already declared. */
-function isSearchable(exposure: ToolInfo["exposure"]): boolean {
-  return exposure === "codemode" || exposure === "deferred";
-}
-
-/**
- * The corpus both search paths rank: every searchable tool, loaded or not.
- *
- * Loading a tool must never change the corpus. If it did, the active set would
- * become part of the index key, and every tool_search that loads something
- * would invalidate the index and pay for a full rebuild on the next turn.
- *
- * Each document carries two dense views. `text` is Pi's document plus a name
- * prefix and feeds the lexical channel untouched; `names` drops the
- * per-property `description` sentences for the second dense vector (see
- * `buildNameDocument` and `benchmarks/REPORT.md` §5.2).
- */
-function searchableDocuments(tools: readonly ToolInfo[], nameView: boolean): ToolDocument[] {
-  return tools
-    .filter((tool) => isSearchable(tool.exposure))
-    .map((tool) => ({
-      id: tool.name,
-      text: buildDocument(tool),
-      ...(nameView ? { names: buildNameDocument(tool) } : {}),
-    }));
-}
 
 /**
  * How many candidates each channel contributes before the caller's `limit` is
@@ -225,6 +198,16 @@ export function piToolsSearch(pi: ExtensionAPI, options: PiToolsSearchOptions = 
   const limit = options.limit ?? parseLimit(process.env.PI_TOOLS_SEARCH_LIMIT);
   const forceBm25 = options.forceBm25 ?? isBm25Only(process.env.PI_TOOLS_SEARCH);
   const nameView = options.nameView ?? process.env.PI_TOOLS_SEARCH_NAME_VIEW !== "0";
+
+  /**
+   * The searchable corpus, rebuilt only when the registry actually changes.
+   *
+   * Pi hands back a fresh object graph on every `getAllTools()`, so the memo
+   * compares content rather than identity; see `createCorpusMemo`. This is the
+   * difference between a pointer test and rebuilding every document text per
+   * query, which is where a long session's memory plateaus.
+   */
+  const corpus = createCorpusMemo(nameView);
 
   // One store per corpus signature: a changed tool set gets a fresh directory
   // instead of forcing a close/delete cycle on a live native collection.
@@ -376,9 +359,28 @@ export function piToolsSearch(pi: ExtensionAPI, options: PiToolsSearchOptions = 
     return removed;
   }
 
+  let signedCorpus: readonly ToolDocument[] | null = null;
+  let signedSignature = "";
+
+  /**
+   * `storeSignature` walks every document's text, so it costs the same order of
+   * work as building the corpus and gets the same treatment: one memo slot,
+   * keyed on the array `corpus` hands back. Sound because the other half of the
+   * key is frozen at install — `backend` and `options.index` are read once and
+   * never reassigned, so `buildOptions(backend)` cannot change under a reused
+   * corpus. The remote-to-local fallback signs against a different backend and
+   * goes through `openAt` instead.
+   */
+  function signatureOf(documents: readonly ToolDocument[]): string {
+    if (documents === signedCorpus) return signedSignature;
+    signedCorpus = documents;
+    signedSignature = storeSignature(documents, buildOptions(backend));
+    return signedSignature;
+  }
+
   /** Rebuild only when the corpus of searchable tools changes (MCP servers connect late). */
   function ensureIndex(documents: readonly ToolDocument[]): Promise<ZvecToolIndex> {
-    const signature = storeSignature(documents, buildOptions(backend));
+    const signature = signatureOf(documents);
     if (indexPromise && signature === indexSignature) return indexPromise;
     indexSignature = signature;
     const remote = backend.name === "bailian" && !options.index?.embedFn;
@@ -447,6 +449,8 @@ export function piToolsSearch(pi: ExtensionAPI, options: PiToolsSearchOptions = 
     indexPromise = null;
     indexSignature = "";
     live.clear();
+    signedCorpus = null;
+    signedSignature = "";
     for (const pending of closing) {
       const index = await pending.catch(() => null);
       index?.close();
@@ -486,8 +490,7 @@ export function piToolsSearch(pi: ExtensionAPI, options: PiToolsSearchOptions = 
           : limit;
 
       const activeSet = new Set(pi.getActiveTools());
-      const all = pi.getAllTools();
-      const searchable = all.filter((tool) => isSearchable(tool.exposure));
+      const { searchable, documents } = corpus(pi.getAllTools());
       if (searchable.length === 0) {
         return {
           content: [{ type: "text" as const, text: "No matching tools found." }],
@@ -499,7 +502,6 @@ export function piToolsSearch(pi: ExtensionAPI, options: PiToolsSearchOptions = 
         };
       }
 
-      const documents = searchableDocuments(all, nameView);
       // `activeSet` only sizes the candidate pool; the set is re-read below,
       // after the await, because a parallel tool_search may have loaded tools in
       // between and a write from this stale snapshot would drop them.
