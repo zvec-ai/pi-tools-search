@@ -35,8 +35,11 @@ type OnnxRuntime = typeof Onnx;
  * that root instead — `…/node_modules/@zvec/pi-tools-search/src/static-onnx.ts`
  * resolves to the owner of `node_modules`. A checkout, whose path has no
  * `node_modules`, gets the bare command rather than a nonsense path.
+ *
+ * Exported for `backend.ts`: its fallback warning has to name the same command,
+ * and deriving it anywhere else would guess a different root.
  */
-function installHint(): string {
+export function installHint(): string {
   const parts = dirname(fileURLToPath(import.meta.url)).split(sep);
   const at = parts.lastIndexOf("node_modules");
   const root = at > 0 ? parts.slice(0, at).join(sep) : "";

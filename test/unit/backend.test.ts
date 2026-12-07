@@ -13,6 +13,7 @@ import {
   REMOTE_WEIGHTS,
   chooseModel,
   localBackend,
+  probeOnnxRuntime,
   selectBackend,
 } from "../../src/backend.ts";
 import {
@@ -23,12 +24,36 @@ import {
   resolveModel,
 } from "../../src/model.ts";
 
+/**
+ * The model a bare `selectBackend({})` lands on here.
+ *
+ * `chooseModel` swaps the graph default for the static table wherever the ONNX
+ * runtime cannot run — musl, Intel macOS — so the suite has to expect the same
+ * decision on every runner rather than only on the ones that happen to have
+ * glibc and a prebuilt binding. What the shipped default *is* stays pinned by
+ * the `chooseModel` cases below, which pass `available` in.
+ */
+const HOST_DEFAULT_MODEL_ID =
+  probeOnnxRuntime() === "loadable" ? DEFAULT_MODEL_ID : FALLBACK_MODEL_ID;
+
+/**
+ * The warnings that are about the value under test.
+ *
+ * `selectBackend` also warns whenever the host cannot run the graph default and
+ * swaps in the static fallback. That is a property of the runner rather than of
+ * the environment being examined, and on musl or Intel macOS it lands in every
+ * call — so a case about the backend name has to look past it.
+ */
+function ignoringFallback(warnings: string[]): string[] {
+  return warnings.filter((message) => !message.includes(FALLBACK_MODEL_ID));
+}
+
 describe("selectBackend", () => {
   it("stays local when nothing is configured", () => {
     const backend = selectBackend({});
     assert.equal(backend.name, "local");
-    assert.equal(backend.modelId, DEFAULT_MODEL_ID);
-    assert.equal(backend.model?.id, DEFAULT_MODEL_ID);
+    assert.equal(backend.modelId, HOST_DEFAULT_MODEL_ID);
+    assert.equal(backend.model?.id, HOST_DEFAULT_MODEL_ID);
     assert.deepEqual(backend.weights, HYBRID_WEIGHTS);
     assert.equal(backend.queryPrefix, "");
     assert.equal(backend.docPrefix, "", "MiniLM is symmetric");
@@ -41,15 +66,16 @@ describe("selectBackend", () => {
     const warnings: string[] = [];
     const backend = selectBackend({ PI_TOOLS_SEARCH_EMBEDDER: "local" }, (m) => warnings.push(m));
     assert.equal(backend.name, "local");
-    assert.deepEqual(warnings, []);
+    assert.deepEqual(ignoringFallback(warnings), []);
   });
 
   it("ignores an unknown backend, with one warning", () => {
     const warnings: string[] = [];
     const backend = selectBackend({ PI_TOOLS_SEARCH_EMBEDDER: "openai" }, (m) => warnings.push(m));
     assert.equal(backend.name, "local");
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /unknown PI_TOOLS_SEARCH_EMBEDDER "openai"/);
+    const aboutTheBackend = ignoringFallback(warnings);
+    assert.equal(aboutTheBackend.length, 1);
+    assert.match(aboutTheBackend[0], /unknown PI_TOOLS_SEARCH_EMBEDDER "openai"/);
   });
 
   it("keeps a local embedder when the remote backend has no key", () => {
@@ -153,6 +179,49 @@ describe("localBackend", () => {
   });
 });
 
+describe("probeOnnxRuntime", () => {
+  // The tarball ships `linux/x64` and `linux/arm64` to every Linux, so the file
+  // check alone cannot tell a glibc host from a musl one; only the libc field
+  // can. Injecting the host is what makes that branch testable off Alpine.
+  it("reports musl on a Linux whose report carries no glibc version", () => {
+    assert.equal(probeOnnxRuntime({ platform: "linux", arch: "x64" }), "musl");
+    assert.equal(probeOnnxRuntime({ platform: "linux", arch: "arm64" }), "musl");
+  });
+
+  it("reports a glibc Linux as loadable, because that binding does load", () => {
+    assert.equal(
+      probeOnnxRuntime({ platform: "linux", arch: "x64", glibcVersionRuntime: "2.39" }),
+      "loadable",
+    );
+    assert.equal(
+      probeOnnxRuntime({ platform: "linux", arch: "arm64", glibcVersionRuntime: "2.31" }),
+      "loadable",
+    );
+  });
+
+  it("never asks the libc question off Linux", () => {
+    assert.equal(
+      probeOnnxRuntime({ platform: "darwin", arch: "arm64" }),
+      "loadable",
+      "no glibc field, and darwin/arm64 is in the tarball",
+    );
+    assert.equal(probeOnnxRuntime({ platform: "win32", arch: "x64" }), "loadable");
+  });
+
+  it("names the arch gap when the binding is absent from the tarball", () => {
+    assert.equal(probeOnnxRuntime({ platform: "darwin", arch: "x64" }), "no-binary");
+    assert.equal(probeOnnxRuntime({ platform: "linux", arch: "s390x" }), "no-binary");
+  });
+
+  it("reads the running host when none is injected", () => {
+    const probe = probeOnnxRuntime();
+    assert.ok(
+      ["loadable", "missing", "no-binary", "musl"].includes(probe),
+      `unexpected probe result: ${probe}`,
+    );
+  });
+});
+
 describe("chooseModel", () => {
   const bekko = resolveModel("bekko");
   const potion = resolveModel("potion");
@@ -169,6 +238,40 @@ describe("chooseModel", () => {
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /no prebuilt binary for \S+/);
     assert.match(warnings[0], /using minishlab\/potion-code-16M-v2 instead/);
+  });
+
+  it("blames the missing install, not the platform, when that is the reason", () => {
+    const warnings: string[] = [];
+    const model = chooseModel(bekko, {
+      available: false,
+      unavailable: "missing",
+      explicit: false,
+      warn: (message) => warnings.push(message),
+    });
+    assert.equal(model.id, FALLBACK_MODEL_ID);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /onnxruntime-node is not installed/);
+    assert.match(warnings[0], /npm i onnxruntime-node/);
+    assert.match(warnings[0], /using minishlab\/potion-code-16M-v2 instead/);
+    assert.doesNotMatch(warnings[0], /no prebuilt binary/);
+  });
+
+  it("names the libc, not the arch, on a musl host that has the binding", () => {
+    const warnings: string[] = [];
+    const model = chooseModel(bekko, {
+      available: false,
+      unavailable: "musl",
+      explicit: false,
+      warn: (message) => warnings.push(message),
+    });
+    assert.equal(model.id, FALLBACK_MODEL_ID);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /publishes no musl build/);
+    assert.match(warnings[0], /this Linux runs on musl/);
+    assert.match(warnings[0], /using minishlab\/potion-code-16M-v2 instead/);
+    // The arch is in the tarball, so the two other explanations are both wrong.
+    assert.doesNotMatch(warnings[0], /no prebuilt binary/);
+    assert.doesNotMatch(warnings[0], /not installed/);
   });
 
   it("keeps a named model, so the error lands where the decision was made", () => {

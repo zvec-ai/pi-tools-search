@@ -40,6 +40,7 @@ import {
   remoteOptionsFromEnv,
   type RemoteEmbedder,
 } from "./remote-embedder.ts";
+import { installHint } from "./static-onnx.ts";
 
 export const REMOTE_BACKEND = "bailian";
 
@@ -124,32 +125,99 @@ export function weightsFor(model: LocalModelSpec): FusionWeights {
 /** The static table a platform without a loadable ONNX runtime falls back to. */
 export const FALLBACK_MODEL_ID = "minishlab/potion-code-16M-v2";
 
+/** Result of probing the ONNX runtime: usable, or one of three ways it is not. */
+export type OnnxRuntimeProbe = "loadable" | "missing" | "no-binary" | "musl";
+
+/** How the probe failed; `chooseModel` words its warning accordingly. */
+export type OnnxUnavailable = Exclude<OnnxRuntimeProbe, "loadable">;
+
 /**
- * Whether `onnxruntime-node` can load here.
+ * The host the probe inspects. Injectable so the musl branch is testable off
+ * Alpine: the tarball hands every Linux the same file, and only the libc says
+ * whether that file can be loaded.
+ */
+export interface OnnxHost {
+  platform: NodeJS.Platform;
+  arch: string;
+  /** `glibcVersionRuntime`; absent on musl, and on every non-Linux platform. */
+  glibcVersionRuntime?: string;
+}
+
+/**
+ * The glibc this process runs on, or nothing when it does not run on glibc.
+ *
+ * Node's diagnostic report is the cheapest libc question answerable without
+ * spawning `ldd` or parsing `/etc/os-release`, and `header.glibcVersionRuntime`
+ * is the field `detect-libc` reads for the same purpose: a version on glibc,
+ * absent on musl. Only Linux is asked — no other platform has a second libc to
+ * be mistaken for — which also keeps the ~15 ms `getReport()` off their path.
+ */
+function glibcVersionRuntime(): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  const report = process.report.getReport() as { header?: { glibcVersionRuntime?: string } };
+  return report.header?.glibcVersionRuntime;
+}
+
+/**
+ * Whether `onnxruntime-node` can load here, and when it cannot, why.
  *
  * The package is one tarball holding a `bin/napi-v6/<platform>/<arch>` directory
  * per target, and its binding hard-codes that path. A supported OS with an
- * unsupported arch — Intel macOS, a musl image — therefore installs cleanly and
- * only fails at `import`. Resolving the package and looking for the one file it
- * will require turns that into a decision made before anything is downloaded,
- * rather than a stack trace on the first search.
+ * unsupported arch — Intel macOS — therefore installs cleanly and only fails at
+ * `import`. Resolving the package and looking for the one file it will require
+ * turns that into a decision made before anything is downloaded, rather than a
+ * stack trace on the first search.
+ *
+ * The three failures need three different pieces of advice, so they are told
+ * apart. `missing` means the optional dependency never landed — a failed
+ * download, `--omit=optional` — and one command repairs it; blaming the platform
+ * for that sends the user looking for a binary that ships in the tarball they do
+ * not have. `no-binary` is a platform gap that no install can fix. `musl` is the
+ * gap the file check cannot see: `linux/x64` and `linux/arm64` are both in the
+ * tarball, so an Alpine container finds the binding, calls itself loadable, and
+ * only dies on `ld-linux-x86-64.so.2` when the first search opens a graph.
  */
-function onnxRuntimeLoadable(): boolean {
+export function probeOnnxRuntime(
+  host: OnnxHost = {
+    platform: process.platform,
+    arch: process.arch,
+    glibcVersionRuntime: glibcVersionRuntime(),
+  },
+): OnnxRuntimeProbe {
+  let resolved: string;
   try {
-    const resolved = import.meta.resolve("onnxruntime-node/package.json");
-    if (!resolved.startsWith("file:")) return false;
-    const binding = join(
-      dirname(fileURLToPath(resolved)),
-      "bin",
-      "napi-v6",
-      process.platform,
-      process.arch,
-      "onnxruntime_binding.node",
-    );
-    return existsSync(binding);
+    resolved = import.meta.resolve("onnxruntime-node/package.json");
   } catch {
-    return false;
+    return "missing";
   }
+  if (!resolved.startsWith("file:")) return "missing";
+  const binding = join(
+    dirname(fileURLToPath(resolved)),
+    "bin",
+    "napi-v6",
+    host.platform,
+    host.arch,
+    "onnxruntime_binding.node",
+  );
+  if (!existsSync(binding)) return "no-binary";
+  return host.platform === "linux" && !host.glibcVersionRuntime ? "musl" : "loadable";
+}
+
+/**
+ * Why the runtime cannot be used, in words that point at a fix.
+ *
+ * Three situations reach `chooseModel` and each has exactly one useful thing to
+ * say: a missing install has a command, musl has neither a command nor a binary
+ * to wait for, and an arch gap names the pair that is absent from the tarball.
+ */
+function unavailableReason(unavailable: OnnxUnavailable | undefined): string {
+  if (unavailable === "missing") {
+    return `onnxruntime-node is not installed (\`${installHint()}\` installs it)`;
+  }
+  if (unavailable === "musl") {
+    return "onnxruntime-node publishes no musl build, and this Linux runs on musl";
+  }
+  return `onnxruntime-node has no prebuilt binary for ${process.platform}-${process.arch}`;
 }
 
 /**
@@ -162,13 +230,19 @@ function onnxRuntimeLoadable(): boolean {
  */
 export function chooseModel(
   model: LocalModelSpec,
-  options: { available: boolean; explicit: boolean; warn?: (message: string) => void },
+  options: {
+    available: boolean;
+    explicit: boolean;
+    /** Read only when `available` is false; absent means the platform gap. */
+    unavailable?: OnnxUnavailable;
+    warn?: (message: string) => void;
+  },
 ): LocalModelSpec {
   if (!model.onnxFile || options.explicit || options.available) return model;
   const fallback = findModel(FALLBACK_MODEL_ID) ?? model;
   options.warn?.(
-    `onnxruntime-node has no prebuilt binary for ${process.platform}-${process.arch}, ` +
-      `so ${model.id} cannot run here; using ${fallback.id} instead ` +
+    `${unavailableReason(options.unavailable)}, so ${model.id} cannot run here; ` +
+      `using ${fallback.id} instead ` +
       "(34 MB, English-only vocabulary). Set EMBED_MODEL to choose another model.",
   );
   return fallback;
@@ -194,8 +268,14 @@ export function localBackend(
     warn?: (message: string) => void;
   } = {},
 ): EmbedderBackend {
+  // An override says whether the runtime loads but not why, so it keeps the
+  // platform-gap wording `chooseModel` falls back to.
+  let probed: OnnxRuntimeProbe = "no-binary";
+  if (options.available === undefined) probed = probeOnnxRuntime();
+  else if (options.available) probed = "loadable";
   const model = chooseModel(resolveModel(name ?? currentModelId()), {
-    available: options.available ?? onnxRuntimeLoadable(),
+    available: probed === "loadable",
+    unavailable: probed === "loadable" ? undefined : probed,
     explicit: options.explicit ?? false,
     warn: options.warn,
   });
